@@ -1,5 +1,8 @@
 name: CI
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 on:
   push:
     branches: ['**']
@@ -166,15 +169,39 @@ jobs:
         if-no-files-found: error
 
   macOS:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
-    - name: Build
+    - name: Setup osxcross container
       run: |
-        export MACOSX_DEPLOYMENT_TARGET=10.14
-        make -j $(getconf _NPROCESSORS_ONLN) -C bsnes
+        docker build -t osxcross-builder - <<'EOF'
+        FROM ghcr.io/crazy-max/osxcross:15.5-r0-ubuntu AS osxcross
+        FROM ubuntu:24.04
+        ENV DEBIAN_FRONTEND=noninteractive
+        RUN apt-get update && apt-get install --no-install-recommends -y \
+          ca-certificates clang file icnsutils libc6-dev lld make \
+          && rm -rf /var/lib/apt/lists/*
+        COPY --from=osxcross /osxcross /osxcross
+        ENV PATH="/osxcross/bin:${PATH}"
+        ENV LD_LIBRARY_PATH="/osxcross/lib"
+        EOF
+    - name: Build Universal macOS app (arm64 + x86_64)
+      run: |
+        docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work osxcross-builder bash -euc '
+          export MACOSX_DEPLOYMENT_TARGET=10.14
+          make -j "$(nproc)" -C bsnes platform=macos compiler=oa64-clang++
+          cp bsnes/out/bsnes.app/Contents/MacOS/bsnes /tmp/bsnes.arm64
+          rm -rf bsnes/obj/* bsnes/out/*
+          make -j "$(nproc)" -C bsnes platform=macos compiler=o64-clang++
+          cp bsnes/out/bsnes.app/Contents/MacOS/bsnes /tmp/bsnes.x86_64
+          LIPO="$(command -v lipo || ls /osxcross/bin/*-apple-darwin*-lipo | head -n 1)"
+          "$LIPO" -create -output bsnes/out/bsnes.app/Contents/MacOS/bsnes /tmp/bsnes.arm64 /tmp/bsnes.x86_64
+          chmod +x bsnes/out/bsnes.app/Contents/MacOS/bsnes
+          file bsnes/out/bsnes.app/Contents/MacOS/bsnes
+          file bsnes/out/bsnes.app/Contents/MacOS/bsnes | grep -F "Mach-O universal binary"
+        '
     - name: Prepare artifacts
       run: |
         mkdir -p bsnes/out/pack
@@ -193,15 +220,40 @@ jobs:
         if-no-files-found: error
 
   macOS-libretro:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
-    - name: Build
+    - name: Setup osxcross container
       run: |
-        export MACOSX_DEPLOYMENT_TARGET=10.14
-        make -j $(getconf _NPROCESSORS_ONLN) -C bsnes target=libretro
+        docker build -t osxcross-builder - <<'EOF'
+        FROM ghcr.io/crazy-max/osxcross:15.5-r0-ubuntu AS osxcross
+        FROM ubuntu:24.04
+        ENV DEBIAN_FRONTEND=noninteractive
+        RUN apt-get update && apt-get install --no-install-recommends -y \
+          ca-certificates clang file libc6-dev lld make \
+          && rm -rf /var/lib/apt/lists/*
+        COPY --from=osxcross /osxcross /osxcross
+        ENV PATH="/osxcross/bin:${PATH}"
+        ENV LD_LIBRARY_PATH="/osxcross/lib"
+        EOF
+    - name: Build Universal macOS libretro core (arm64 + x86_64)
+      run: |
+        docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work osxcross-builder bash -euc '
+          export MACOSX_DEPLOYMENT_TARGET=10.14
+          make -j "$(nproc)" -C bsnes target=libretro platform=macos compiler=oa64-clang++
+          cp bsnes/out/bsnes_hd_fix_libretro.dylib /tmp/bsnes_hd_fix_libretro.arm64.dylib
+          rm -rf bsnes/obj/* bsnes/out/*
+          make -j "$(nproc)" -C bsnes target=libretro platform=macos compiler=o64-clang++
+          cp bsnes/out/bsnes_hd_fix_libretro.dylib /tmp/bsnes_hd_fix_libretro.x86_64.dylib
+          LIPO="$(command -v lipo || ls /osxcross/bin/*-apple-darwin*-lipo | head -n 1)"
+          "$LIPO" -create -output bsnes/out/bsnes_hd_fix_libretro.dylib \
+            /tmp/bsnes_hd_fix_libretro.arm64.dylib \
+            /tmp/bsnes_hd_fix_libretro.x86_64.dylib
+          file bsnes/out/bsnes_hd_fix_libretro.dylib
+          file bsnes/out/bsnes_hd_fix_libretro.dylib | grep -F "Mach-O universal binary"
+        '
     - name: Prepare artifacts
       run: |
         mkdir -p bsnes/out/pack

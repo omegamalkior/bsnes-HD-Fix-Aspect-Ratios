@@ -182,8 +182,8 @@ auto PPU::Line::renderMode7HD(PPU::IO::Background& self, uint8 source) -> void {
     int pixelXp = INT_MIN;
     for(int x : range(256+2*ppufast.widescreen())) {
       x -= ppufast.widescreen();
-      bool doAbove = self.aboveEnable && !windowAbove[ppufast.winXad(x, false)];
-      bool doBelow = self.belowEnable && !windowBelow[ppufast.winXad(x, true)];
+      bool doAbove = self.aboveEnable && !windowAbove[winXad(x, false)];
+      bool doBelow = self.belowEnable && !windowBelow[winXad(x, true)];
 
       for(int xs : range(scale)) {
         float xf = x + xs * 1.0 / scale - 0.5;
@@ -225,8 +225,8 @@ auto PPU::Line::renderMode7HD(PPU::IO::Background& self, uint8 source) -> void {
         }
 
         if(mosSing) {
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotAbove(x, pixel.source, pixel.priority, pixel.color);
-          if(self.belowEnable && !windowBelow[ppufast.winXad(x, true)]) plotBelow(x, pixel.source, pixel.priority, pixel.color);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotAbove(x, pixel.source, pixel.priority, pixel.color);
+          if(self.belowEnable && !windowBelow[winXad(x, true)]) plotBelow(x, pixel.source, pixel.priority, pixel.color);
         } else
         if(sampScale == 1) {
           if(!skip && doAbove && (!extbg || pixel.priority > above->priority)) *above = pixel;

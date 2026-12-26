@@ -69,7 +69,7 @@ auto PPU::Line::renderMode7(PPU::IO::Background& self, uint8 source) -> void {
 
     uint32 mctc = luma[mosaicColor];
 
-    if(self.aboveEnable && !windowAbove[ppufast.winXad(X, false)]) plotAbove(X, source, mosaicPriority, mctc);
-    if(self.belowEnable && !windowBelow[ppufast.winXad(X, true)]) plotBelow(X, source, mosaicPriority, mctc);
+    if(self.aboveEnable && !windowAbove[winXad(X, false)]) plotAbove(X, source, mosaicPriority, mctc);
+    if(self.belowEnable && !windowBelow[winXad(X, true)]) plotBelow(X, source, mosaicPriority, mctc);
   }
 }

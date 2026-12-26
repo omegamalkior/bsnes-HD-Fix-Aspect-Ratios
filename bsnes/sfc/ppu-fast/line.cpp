@@ -91,17 +91,23 @@ auto PPU::Line::flush() -> void {
       if(lio.bgMode == 7) ppu.wsMode7Seen++;
       //(which layers the game is scrolling, see PPU::wsMoving)
       if(Line::start + y < 240) {
+        uint ly = Line::start + y;
         const PPU::IO::Background* lb[4] = {&lio.bg1, &lio.bg2, &lio.bg3, &lio.bg4};
         for(uint n : range(4)) {
           uint32 scroll = (lb[n]->hoffset & 1023) | (lb[n]->voffset & 1023) << 10;
-          if(scroll != ppu.wsLineScroll[n][Line::start + y]) {
+          if(ppu.wsLineSeen[n][ly] && scroll != ppu.wsLineScroll[n][ly]) {
             ppu.wsScrolled[n] = true;
-            if(!ppu.wsLineTouched[n][Line::start + y]) ppu.wsLineStart[n][Line::start + y] = ppu.wsLineScroll[n][Line::start + y];
-            ppu.wsLineTouched[n][Line::start + y] = true;
+            if(!ppu.wsLineTouched[n][ly]) ppu.wsLineStart[n][ly] = ppu.wsLineScroll[n][ly];
+            ppu.wsLineTouched[n][ly] = true;
+            if((scroll >> 10) != (ppu.wsLineScroll[n][ly] >> 10)) {
+              ppu.wsVertScrolled[n] = true;
+              ppu.wsLineVertMoved[n][ly] = true;
+            }
           }
-          ppu.wsOffLines[n] += (bool)(scroll & 255) - (bool)(ppu.wsLineScroll[n][Line::start + y] & 255);
-          ppu.wsLineScroll[n][Line::start + y] = scroll;
-          if(lb[n]->hoffset & 255) ppu.wsLineMoved[n][Line::start + y] = true;
+          ppu.wsLineSeen[n][ly] = true;
+          ppu.wsOffLines[n] += (bool)(scroll & 255) - (bool)(ppu.wsLineScroll[n][ly] & 255);
+          ppu.wsLineScroll[n][ly] = scroll;
+          if(lb[n]->hoffset & 255) ppu.wsLineMoved[n][ly] = true;
         }
       }
       //(the scroll positions in the middle of the picture, below status bars, for wsJudgeFrame)
@@ -244,7 +250,7 @@ auto PPU::Line::render(bool fieldID) -> void {
   const uint outScale = scale;
   bool fast = ppufast.smw.cart && hd && scale > 1 && !ss && io.bgMode != 7 && !hires && !ppu.hires() && !ppu.interlace()
            && ppufast.windRad() == 0 && wsm == 0
-           && ppufast.plainWindows();
+           && plainWindows();
   for (int i = 1; fast && i < scale; i++) if(bgFixedColors[i] != bgFixedColors[0]) fast = false;
   if(fast) scale = 1;
   rscale = scale;
@@ -299,7 +305,7 @@ auto PPU::Line::render(bool fieldID) -> void {
         const Pixel& b = below[e];
         uint s = a.source == Source::COL ? b.source : a.source;
         if(s == n) self = true;
-        if(s == n || s == Source::OBJ1 || s == Source::OBJ2) shown = true;
+        if(s == n || s == Source::OBJ1 || s == Source::OBJ2 || (s == Source::COL && !ppufast.wsBackdropBlack())) shown = true;
         else if(s <= Source::BG4 && wsWide[s]) shown = true;
       }
       ppufast.wsEdgeShown[n][this->y] = shown;
@@ -317,6 +323,11 @@ auto PPU::Line::render(bool fieldID) -> void {
   int THRESHOLD = 4;
   y = this->y;
   uint windRad = ppufast.windRad();
+  bool expandOneL = true, expandOneR = true, expandTwoL = true, expandTwoR = true;
+  if (!ppu.strwin() && (io.col.window.aboveMask != 0 || io.col.window.belowMask != 0)) {
+    if (io.col.window.oneEnable) windowExpand(nullptr, false, expandOneL, expandOneR);
+    if (io.col.window.twoEnable) windowExpand(nullptr, true,  expandTwoL, expandTwoR);
+  }
   for (int offset = 0; offset < scale; offset++) {
     int oneLeft  = io.window.oneLeft;
     int oneRight = io.window.oneRight;
@@ -400,24 +411,24 @@ auto PPU::Line::render(bool fieldID) -> void {
       int l  = ws + scale;
       int r  = ws + 255 * scale;
       int rw = ws + 255 * scale + ws + scale * 10;
-      if (oneLeft < l) {
+      if (expandOneL && oneLeft < l) {
         oneLeft = lw;
-      } else if (oneLeft >= r) {
+      } else if (expandOneR && oneLeft >= r) {
         oneLeft = rw;
       }
-      if (oneRight < l) {
+      if (expandOneL && oneRight < l) {
         oneRight = lw;
-      } else if (oneRight >= r) {
+      } else if (expandOneR && oneRight >= r) {
         oneRight = rw;
       }
-      if (twoLeft < l) {
+      if (expandTwoL && twoLeft < l) {
         twoLeft = lw;
-      } else if (twoLeft >= r) {
+      } else if (expandTwoR && twoLeft >= r) {
         twoLeft = rw;
       }
-      if (twoRight < l) {
+      if (expandTwoL && twoRight < l) {
         twoRight = lw;
-      } else if (twoRight >= r) {
+      } else if (expandTwoR && twoRight >= r) {
         twoRight = rw;
       } 
       if(int smwPan = ppufast.wsPan() * (int)scale) {
@@ -492,11 +503,12 @@ auto PPU::Line::render(bool fieldID) -> void {
 auto PPU::Line::pixel(uint x, Pixel above, Pixel below, uint ws, uint wsm,
                       uint wsma, uint32 bgFixedColor) const -> uint32 { 
   uint32 r = 0;
-  if(!windowAbove[ppufast.winXadHd(x, false)]) above.color = 0x0000;
-  if(!windowBelow[ppufast.winXadHd(x, true)]) r = above.color;
+  const bool wa = windowAbove[winXadHd(x, false)];
+  if(!wa) above.color = 0x0000;
+  if(!windowBelow[winXadHd(x, true)]) r = above.color;
   else if(!io.col.enable[above.source]) r = above.color;
-  else if(!io.col.blendMode) r = blend(above.color, bgFixedColor, io.col.halve && windowAbove[x]);
-  else r = blend(above.color, below.color, io.col.halve && windowAbove[x] && below.source != Source::COL);
+  else if(!io.col.blendMode) r = blend(above.color, bgFixedColor, io.col.halve && wa);
+  else r = blend(above.color, below.color, io.col.halve && wa && below.source != Source::COL);
   if(wsm > 0) {
     x /= ppufast.hdScale();
     x %= 256 + 2 * ws;

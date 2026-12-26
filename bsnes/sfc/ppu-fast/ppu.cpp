@@ -35,25 +35,26 @@ auto PPU::hdMosaic() const -> uint { return configuration.hacks.ppu.mode7.mosaic
 auto PPU::widescreen() const -> uint { return wsExt; }
 auto PPU::widescreenRaw() const -> uint { return !hd() || configuration.hacks.ppu.mode7.wsMode == 0 ? 0 : configuration.hacks.ppu.mode7.widescreen; }
 auto PPU::wsbg(uint bg) const -> uint {
-  if (smw.cart) return bg == Source::BG1 || bg == Source::BG2 ? 1 : bg == Source::BG3 ? (smw.box ? 0 : 2032) : 0;
+  if (smw.cart) return bg == Source::BG1 || bg == Source::BG2 ? 1 : bg == Source::BG3 ? 2032 : 0;
   if (bg == Source::BG1) return configuration.hacks.ppu.mode7.wsbg1;
   if (bg == Source::BG2) return configuration.hacks.ppu.mode7.wsbg2;
   if (bg == Source::BG3) return configuration.hacks.ppu.mode7.wsbg3;
   if (bg == Source::BG4) return configuration.hacks.ppu.mode7.wsbg4;
   return 0; }
 auto PPU::wsobj() const -> uint { if (smw.cart) return 1; return configuration.hacks.ppu.mode7.wsobj; }
-auto PPU::winXad(uint x, bool bel) const -> uint {
-  if (smw.cart) return x + widescreen();
-  return ((configuration.hacks.ppu.mode7.igwin != 0 && (configuration.hacks.ppu.mode7.igwin >= 3
-       || configuration.hacks.ppu.mode7.igwin >= 2 && ((bel ? io.col.window.belowMask : io.col.window.aboveMask) == 0)
-       || configuration.hacks.ppu.mode7.igwin >= 1 && ((bel ? io.col.window.belowMask : io.col.window.aboveMask) == 2)))
-    ? configuration.hacks.ppu.mode7.igwinx : x) + widescreen(); }
-auto PPU::winXadHd(uint x, bool bel) const -> uint {
-  if (smw.cart) return x;
-  return (configuration.hacks.ppu.mode7.igwin != 0 && (configuration.hacks.ppu.mode7.igwin >= 3
-       || configuration.hacks.ppu.mode7.igwin >= 2 && ((bel ? io.col.window.belowMask : io.col.window.aboveMask) == 0)
-       || configuration.hacks.ppu.mode7.igwin >= 1 && ((bel ? io.col.window.belowMask : io.col.window.aboveMask) == 2)))
-    ? (configuration.hacks.ppu.mode7.igwinx + widescreen()) * PPU::hdScale() : x; }  //x counts from the left edge of the widened line
+auto PPU::Line::igwinActive(bool bel) const -> bool {
+  if (ppufast.smw.cart || ppufast.widescreen() == 0 || ppufast.wsOverride()) return false;
+  uint igwin = configuration.hacks.ppu.mode7.igwin;
+  if (igwin == 0 || (igwin == 1 && io.bgMode != 7)) return false;
+  uint mask = bel ? io.col.window.belowMask : io.col.window.aboveMask;
+  return igwin >= 3 || (igwin >= 2 && mask == 0) || (igwin >= 1 && mask == 2);
+}
+auto PPU::Line::winXad(uint x, bool bel) const -> uint {
+  return (igwinActive(bel) ? configuration.hacks.ppu.mode7.igwinx : x) + ppufast.widescreen();
+}
+auto PPU::Line::winXadHd(uint x, bool bel) const -> uint {
+  return igwinActive(bel) ? (configuration.hacks.ppu.mode7.igwinx + ppufast.widescreen()) * ppufast.hdScale() : x;  //x counts from the left edge of the widened line
+}
 auto PPU::wsNoRepeatOn() const -> bool { return configuration.hacks.ppu.mode7.wsNoRepeat; }
 auto PPU::wsOldOn() const -> bool { return configuration.hacks.ppu.mode7.wsOld; }
 auto PPU::wsStaleOn() const -> bool { return configuration.hacks.ppu.mode7.wsStale; }
@@ -62,7 +63,11 @@ auto PPU::strwin() const -> bool { if (smw.cart) return false; return configurat
 auto PPU::vramExt(uint addr) const -> uint { return addr & configuration.hacks.ppu.mode7.vramExt; }
 auto PPU::bgGrad() const -> uint { return !hd() ? 0 : configuration.hacks.ppu.mode7.bgGrad; }
 auto PPU::windRad() const -> uint { return !hd() ? 0 : configuration.hacks.ppu.mode7.windRad; }
-auto PPU::plainWindows() const -> bool { return smw.cart || configuration.hacks.ppu.mode7.igwin == 0; }
+auto PPU::Line::plainWindows() const -> bool {
+  return ppufast.smw.cart || ppufast.widescreen() == 0 || ppufast.wsOverride()
+      || configuration.hacks.ppu.mode7.igwin == 0
+      || (configuration.hacks.ppu.mode7.igwin == 1 && io.bgMode != 7);
+}
 auto PPU::wsOverrideCandidate() const -> bool { if (smw.cart) return false; return configuration.hacks.ppu.mode7.wsMode == 1; }
 auto PPU::wsOverride() const -> bool { return mode7LineGroups.count < 1 && wsOverrideCandidate(); }
 auto PPU::wsBgCol() const -> bool { return configuration.hacks.ppu.mode7.wsBgCol == 2
@@ -170,6 +175,9 @@ auto PPU::scanline() -> void {
         if(lines) wsTorn[n] = max(wsTorn[n], (uint32)((apart - abs(th)) / lines));
       }
       wsScrolled[n] = false;
+      if(wsVertScrolled[n]) wsVertFrames[n]++, wsVertRest[n] = 0;
+      else if(wsVertRest[n] < 255) wsVertRest[n]++;
+      wsVertScrolled[n] = false;
       wsEdgeLines[n] = 0;
       for(uint y : range(240)) wsEdgeLines[n] += wsEdgeSelf[n][y];
     }
@@ -185,6 +193,7 @@ auto PPU::scanline() -> void {
       }
     }
     wsCutFrame();
+    wsVertFrame();
     wsJudgeFrame();
     wsFrameTiles();
   }
@@ -224,7 +233,7 @@ auto PPU::refresh() -> void {
     if(!latch.overscan && pitch != frame.pitch && width != frame.width && height != frame.height) {
       // The first HD frame after a load has a widescreen stride. Clearing
       // its border at native pitch erases a band inside the picture.
-      const uint stride = (zelda.shadow || zelda.redux) ? pitch * hdScale() : 256 * hdScale() * hdScale();
+      const uint stride = zelda.cart ? pitch * hdScale() : 256 * hdScale() * hdScale();
       for(uint y : range(240)) {
         if(y >= 8 && y <= 230) continue;  //these scanlines are always rendered.
         auto output = this->output + (!hd() ? (y * 1024 + (interlace() && field() ? 512 : 0)) : y * stride);

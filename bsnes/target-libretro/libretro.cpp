@@ -21,12 +21,19 @@ static int run_ahead_frames = 0;
 
 static void audio_queue(int16_t left, int16_t right)
 {
+	if (audio_buffer_index + 2 > audio_buffer_max || audio_buffer_index + 2 > AUDIOBUFSIZE)
+	{
+		if (audio_buffer_index > 0)
+			audio_batch_cb(audio_buffer, audio_buffer_index / 2);
+		audio_buffer_index = 0;
+	}
+
 	audio_buffer[audio_buffer_index++] = left;
 	audio_buffer[audio_buffer_index++] = right;
 
-	if (audio_buffer_index == audio_buffer_max)
+	if (audio_buffer_index >= audio_buffer_max)
 	{
-		audio_batch_cb(audio_buffer, audio_buffer_max/2);
+		audio_batch_cb(audio_buffer, audio_buffer_index / 2);
 		audio_buffer_index = 0;
 	}
 }
@@ -1159,6 +1166,7 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game()
 {
+	audio_buffer_index = 0;
 	program->save();
 	emulator->unload();
 }

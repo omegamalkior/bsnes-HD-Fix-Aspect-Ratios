@@ -16,6 +16,23 @@ auto PPU::Line::renderObject(PPU::IO::Object& self) -> void {
   for(uint n : range(ppu.ItemLimit)) items[n].valid = false;
   for(uint n : range(ppu.TileLimit)) tiles[n].valid = false;
 
+  const int dkcPan = ppufast.mmx.pan + ppufast.zelda.pan;
+  const int wsl = -((int)ppufast.widescreen());
+  const int wsr = 256 + ((int)ppufast.widescreen());
+  int panVisL = wsobj == 3 ? 0 : wsl;
+  int panVisR = wsobj == 3 ? 256 : wsr;
+  if(dkcPan && wsobj != 3) {
+    if(!ppufast.smw.cart && y < 240) {
+      panVisL = max(panVisL, (int)ppufast.smw.maskL[y]);
+      panVisR = min(panVisR, (int)ppufast.smw.maskR[y]);
+    }
+    if(ppufast.mmx.pan && ppufast.mmx.panHeld) {
+      const int far = 1 << 20;
+      if(ppufast.mmx.panLeft != -far) panVisL = max(panVisL, ppufast.mmx.panLeft - ppufast.mmx.panSx - ppufast.mmx.pan);
+      if(ppufast.mmx.panRight != far) panVisR = min(panVisR, ppufast.mmx.panRight - ppufast.mmx.panSx - ppufast.mmx.pan);
+    }
+  }
+
   for(uint n : range(128)) {
     ObjectItem item{true, uint8_t(self.first + n & 127)};
     const auto& object = ppu.objects[item.index];
@@ -33,14 +50,20 @@ auto PPU::Line::renderObject(PPU::IO::Object& self) -> void {
       item.height = heights[self.baseSize];
     }
 
-    if((wsobj == 0 || wsobj == 3) && object.x > 256 && object.x + item.width - 1 < 512) continue;
     uint height = item.height >> self.interlace;
-    if((y >= object.y && y < object.y + height)
-    || (object.y + height >= 256 && y < (object.y + height & 255))
-    ) {
-      if(itemCount++ >= ppu.ItemLimit) break;
-      items[itemCount - 1] = item;
+    if(!((y >= object.y && y < object.y + height)
+      || (object.y + height >= 256 && y < (object.y + height & 255)))) continue;
+    if(wsobj == 0 || wsobj == 3) {
+      int pan = dkcPan ? (ppufast.mmx.pan && ppufast.dkcHud(item.index) ? 0 : dkcPan) : 0;
+      if(!pan) {
+        if(object.x > 256 && object.x + item.width - 1 < 512) continue;
+      } else {
+        int sx = (object.x > 352 ? (int)object.x - 512 : (int)object.x) - pan;
+        if(sx >= panVisR || sx + (int)item.width <= panVisL) continue;
+      }
     }
+    if(itemCount++ >= ppu.ItemLimit) break;
+    items[itemCount - 1] = item;
   }
 
   for(int n : reverse(range(ppu.ItemLimit))) {
@@ -74,7 +97,6 @@ auto PPU::Line::renderObject(PPU::IO::Object& self) -> void {
     int smwX = ppufast.smw.cart ? ppufast.smwSpriteX(item.index, x, smwRecorded) : 0;
     const int smwWs = ppufast.widescreen();
     //(Donkey Kong Country level ends: sprites move with the view, the status display stays, see dkcPan)
-    const int dkcPan = ppufast.mmx.pan + ppufast.zelda.pan;
     const int dkcX = dkcPan ? (x > 352 ? x - 512 : x) - (ppufast.mmx.pan && ppufast.dkcHud(item.index) ? 0 : dkcPan) : 0;
 
     uint16 tiledataAddress = self.tiledataAddress;
@@ -147,8 +169,6 @@ auto PPU::Line::renderObject(PPU::IO::Object& self) -> void {
   }
 
   auto luma = ppu.lightTable[io.displayBrightness];
-  int wsl = -((int)ppufast.widescreen());
-  int wsr = 256 + ((int)ppufast.widescreen());
   for(uint x : range(lineMask + 1)) {//
     if(!priority[x]) continue;
     uint8 source = palette[x] < 192 ? Source::OBJ1 : Source::OBJ2;
@@ -161,13 +181,13 @@ auto PPU::Line::renderObject(PPU::IO::Object& self) -> void {
     
     if(ppufast.hires() && ppufast.hd()) {
       // Match non-hires backgrounds in hires mode (see background)
-      if(self.aboveEnable && !windowAbove[ppufast.winXad(xc, false)]) plotHD(above, xc, source, priority[x], mctc, true, false);
-      if(self.aboveEnable && !windowAbove[ppufast.winXad(xc, false)]) plotHD(above, xc, source, priority[x], mctc, true, true);
-      if(self.aboveEnable && !windowAbove[ppufast.winXad(xc, false)]) plotHD(below, xc, source, priority[x], mctc, true, false);
-      if(self.aboveEnable && !windowAbove[ppufast.winXad(xc, false)]) plotHD(below, xc, source, priority[x], mctc, true, true);
+      if(self.aboveEnable && !windowAbove[winXad(xc, false)]) plotHD(above, xc, source, priority[x], mctc, true, false);
+      if(self.aboveEnable && !windowAbove[winXad(xc, false)]) plotHD(above, xc, source, priority[x], mctc, true, true);
+      if(self.aboveEnable && !windowAbove[winXad(xc, false)]) plotHD(below, xc, source, priority[x], mctc, true, false);
+      if(self.aboveEnable && !windowAbove[winXad(xc, false)]) plotHD(below, xc, source, priority[x], mctc, true, true);
     } else {
-      if(self.aboveEnable && !windowAbove[ppufast.winXad(xc, false)]) plotAbove(xc, source, priority[x], mctc);
-      if(self.belowEnable && !windowBelow[ppufast.winXad(xc, true)])  plotBelow(xc, source, priority[x], mctc);
+      if(self.aboveEnable && !windowAbove[winXad(xc, false)]) plotAbove(xc, source, priority[x], mctc);
+      if(self.belowEnable && !windowBelow[winXad(xc, true)])  plotBelow(xc, source, priority[x], mctc);
     }
   }
 }

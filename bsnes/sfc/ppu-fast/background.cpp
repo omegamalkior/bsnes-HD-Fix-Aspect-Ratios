@@ -18,10 +18,13 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
   if(wsConf == 14) {
     return;
   }
+  const bool smwBoxLine = ppufast.smw.box && source == Source::BG3
+                       && self.screenAddress == 0x5800 && self.screenSize == 0
+                       && this->y >= 64 && this->y < 184;
   bool autoCrop = false;
   int ws = (int)ppufast.widescreen();
   if(ws > 0) {
-    if(ppufast.wsOverride()) {
+    if(ppufast.wsOverride() || smwBoxLine) {
       ws = 0;
     } else if(wsConf == 12) {
       ws = -8;
@@ -77,31 +80,98 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
       bool edgesClipped = self.aboveEnable && self.window.aboveEnable
                        && windowMasks(0) && windowMasks(255) && !windowMasks(128);
       if(edgesClipped && source <= Source::BG2) lineScrolled = false;
-      // DKC3 lakeside water uses a scrolling BG3 reflection blended with BG1.
-      // Both layers must extend together even before the level layout is verified.
-      // The main and sub screens swap roles below the reflection.
-      const bool lakeBlend = ppufast.mmx.dkc && ppufast.mmx.dkcLayer == 1 && io.bgMode == 1
-          && (source == Source::BG1 || source == Source::BG3) && io.col.blendMode
-          && ((io.bg1.belowEnable && io.bg3.aboveEnable) || (io.bg1.aboveEnable && io.bg3.belowEnable))
-          && io.bg1.screenAddress == 0x7000 && io.bg1.screenSize == 2
-          && io.bg2.screenAddress == 0x7800 && io.bg2.screenSize == 1
-          && io.bg3.screenAddress == 0x6c00 && io.bg3.screenSize == 0
-          && io.bg3.tiledataAddress == 0x6000;
-      if(oneScreenWide && lineScrolled && this->y < 240
-      && (lakeBlend || (ppufast.wsPattern(source) && ppufast.wsEdgeLines[source] >= 16
-                     && ppufast.wsEdgeShown[source][this->y])))
+      const bool vertScrolled = wsConf == 16 && !edgesClipped && this->y < 240
+          && ppufast.wsLineVertMoved[source][this->y] && ppufast.wsVertPattern[source];
+      // DKC1-3 blended water/weather layers (and DKC3 lakeside water before level verification)
+      // extend together across main/sub color math without widening stationary menus or HUDs.
+      const bool hasAboveMath = (io.bg1.aboveEnable && io.col.enable[Source::BG1])
+                             || (io.bg2.aboveEnable && io.col.enable[Source::BG2])
+                             || (io.bg3.aboveEnable && io.col.enable[Source::BG3]);
+      const bool hasBelowBg = io.bg1.belowEnable || io.bg2.belowEnable || io.bg3.belowEnable;
+      const bool inPixelBlend = io.col.blendMode && ((self.aboveEnable && io.col.enable[source] && hasBelowBg)
+                                                  || (self.belowEnable && hasAboveMath));
+      const bool dkcLevelSetup = ppufast.mmx.on[ppufast.mmx.dkcLayer]
+          || (ppufast.mmx.dkcLayer == 1
+              && io.bg2.screenAddress == 0x7800 && io.bg2.screenSize == 1
+              && io.bg3.screenSize == 0);
+      const bool lakeBlend = ppufast.mmx.dkc && io.bgMode == 1 && !edgesClipped
+          && inPixelBlend && dkcLevelSetup;
+      const bool mode7Scene = ppufast.wsMode7Frame || ppufast.wsMode7Seen >= 32;
+      bool periodicSky = false;
+      if(oneScreenWide && !lineScrolled && !vertScrolled && !edgesClipped && this->y < 240
+      && io.bgMode != 5 && io.bgMode != 6 && !self.mosaicEnable
+      && ppufast.wsEdgeLines[source] >= 16 && ppufast.wsEdgeShown[source][this->y]
+      && (ppufast.wsPattern(source) || mode7Scene
+          || ppufast.wsMoving(0) || ppufast.wsMoving(1) || ppufast.wsMoving(2) || ppufast.wsMoving(3))) {
+        const uint vwrap = self.screenSize & 2 ? 511 : 255;
+        auto rowPeriodic = [&](uint vy, bool& nonEmpty) -> bool {
+          uint w[4] = {getTile(self, 0, vy), getTile(self, 8, vy), getTile(self, 16, vy), getTile(self, 24, vy)};
+          for(uint tx = 4; tx < 32; tx++) {
+            if(getTile(self, tx * 8, vy) != w[tx & 3]) return false;
+          }
+          uint bpp = 2 << self.tileMode;
+          uint base = self.tiledataAddress >> (3 + self.tileMode);
+          uint mask = 0x0fff >> self.tileMode;
+          nonEmpty = false;
+          for(uint k : range(4)) {
+            uint t = ((w[k] & 0x03ff) + base) & mask;
+            uint row = (vy & 7) ^ (w[k] & 0x8000 ? 7 : 0);
+            uint addr = ppu.vramExt((t << (3 + self.tileMode)) + row);
+            for(uint p = 0; p < bpp / 2; p++) {
+              if(ppu.vram[addr + p * 8]) { nonEmpty = true; break; }
+            }
+            if(nonEmpty) break;
+          }
+          return true;
+        };
+        bool nonEmpty = false;
+        if(rowPeriodic((this->y + self.voffset) & vwrap, nonEmpty) && nonEmpty) {
+          if(ppufast.wsPattern(source)) {
+            periodicSky = true;
+          } else {
+            bool allPeriodic = true;
+            for(uint py = 4; py < 220; py += 4) {
+              const auto& lio = ppufast.lines[py].io;
+              if(lio.displayDisable) continue;
+              const PPU::IO::Background& lb = source == Source::BG1 ? lio.bg1 : source == Source::BG2 ? lio.bg2 : source == Source::BG3 ? lio.bg3 : lio.bg4;
+              if((!lb.aboveEnable && !lb.belowEnable) || lb.screenAddress != self.screenAddress
+              || lb.screenSize != self.screenSize || lb.tileMode != self.tileMode
+              || lb.tiledataAddress != self.tiledataAddress || lb.tileSize != self.tileSize) continue;
+              bool dummy = false;
+              if(!rowPeriodic((py + lb.voffset) & vwrap, dummy)) { allPeriodic = false; break; }
+            }
+            periodicSky = allPeriodic;
+          }
+        }
+      }
+      const bool stationaryBpp2Ui = self.tileMode == TileMode::BPP2 && io.bgMode != 0
+                                 && !(self.hoffset & 255) && ppufast.wsOffLines[source] == 0;
+      if(oneScreenWide && this->y < 240
+      && (((lineScrolled || vertScrolled)
+        && (lakeBlend
+         || (mode7Scene && self.tileMode != TileMode::BPP2 && ppufast.wsEdgeShown[source][this->y])
+         || (ppufast.wsPattern(source) && ppufast.wsEdgeLines[source] >= 16
+             && ppufast.wsEdgeShown[source][this->y])))
+       || periodicSky))
         oneScreenWide = false, scrollingLayer = true;
+      else if(!oneScreenWide && !(edgesClipped && source <= Source::BG2) && !stationaryBpp2Ui
+           && (lineScrolled || ppufast.wsMoving(source)
+            || (mode7Scene && self.tileMode != TileMode::BPP2
+                && !ppufast.wsObjectOn[source] && !ppufast.wsLayer[source].foreign)))
+        scrollingLayer = true;
       //(a layer whose side areas come from verified level data is part of the level, wherever it is scrolled)
       bool levelData = source <= Source::BG2 && (ppufast.mmx.on[source] || ppufast.zelda.on[source]);
       if (levelData) {}
       //(Chrono Trigger world map: the layers hold nothing real beyond the picture)
       else if (ppufast.ctWorldMap && source <= Source::BG3) ws = 0;
       else if (oneScreenWide) ws = 0;
-      //(a line of a scrolling one-screen layer that sits at 0 right now is still part of it, such as the
-      //still bands of Contra III's shaking city, not a fixed overlay)
+      //(a line of a scrolling layer that sits at 0 right now is still part of it, such as the
+      //still bands of Contra III's shaking city or a Mode 7 horizon sky, not a fixed overlay)
       else if (scrollingLayer) {}
       else if (wsConf == 15 && self.tileSize == 0 && self.hoffset == 0) ws = 0;
-      else if (wsConf == 16 && self.tileSize == 0 && self.hoffset == 0 && self.voffset == 0) ws = 0;
+      else if (wsConf == 16 && self.tileSize == 0
+            && ((self.hoffset == 0 && (self.voffset == 0 || ((self.voffset + 1) & 255) == 0))
+             || stationaryBpp2Ui)) ws = 0;
     } else if(wsConf == 0
         || (wsConf >= 2 && wsConf <= 11 && (((wsConf % 2) != 0) == (y < (((int)(wsConf / 2)) * 40))))
         || (wsConf >= 1000 && wsConf < 3000 && ((wsConf < 2000) != (y < ((int)(wsConf % 1000)))))
@@ -134,7 +204,7 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
   uint paletteShift = 2 << self.tileMode;
 
   uint hscroll = self.hoffset;
-  if(ppufast.smw.pan && !(source == Source::BG3 && (ppufast.smw.box || (ppufast.smw.hud && this->y < 32)))) hscroll += ppufast.smw.pan;
+  if(ppufast.smw.pan && !(source == Source::BG3 && (smwBoxLine || (ppufast.smw.hud && this->y < 32)))) hscroll += ppufast.smw.pan;
   //(Donkey Kong Country level ends: the view is moved, see dkcPan. the game's own picture then lies at
   //gx = x + lpan in 0..255, and everything decided by "inside the picture or beside it" goes by gx)
   const uint hscroll0 = hscroll;
@@ -174,8 +244,8 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
   int xlo = -ws, xhi = width + ws;
   //A Link to the Past overworld: the side areas come from the game's area data (zelda.cpp)
   const bool zeldaSides = ws > 0 && source <= Source::BG2 && ppufast.zelda.on[source] && !hires && !offsetPerTileMode
-                       // A one-pixel mosaic is transparent. Both hacks leave the flag set outdoors.
-                       && (!self.mosaicEnable || (io.mosaic.size == 1 && (ppufast.zelda.shadow || ppufast.zelda.redux)))
+                       // A one-pixel mosaic is transparent. ALttP leaves the flag set outdoors after mosaic transitions.
+                       && (!self.mosaicEnable || (io.mosaic.size == 1 && ppufast.zelda.cart))
                        && !self.tileSize && (self.hoffset & 1023) == (ppufast.zelda.scrollX[source] & 1023)
                        && (self.voffset & 1023) == (ppufast.zelda.scrollY[source] & 1023);
   //Mega Man X stages: the side areas come from the game's stage data (mmxwide.cpp). each line is
@@ -211,7 +281,7 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
     if(x + 8 <= xlo) x += (xlo - x) / 8 * 8;
   }
   const bool simple = ppufast.smw.cart && rscale == 1 && !hires && !ppufast.hires() && !autoCrop && !self.mosaicEnable
-                   && !directColorMode && !ppufast.interlace() && ppufast.plainWindows();
+                   && !directColorMode && !ppufast.interlace() && plainWindows();
   const uint64 planeMask = self.tileMode >= TileMode::BPP8 ? ~0ull : self.tileMode >= TileMode::BPP4 ? 0xffffffffull : 0xffffull;
   const uint wsAll = ppufast.widescreen();
   const bool aboveOn = self.aboveEnable, belowOn = self.belowEnable;
@@ -224,10 +294,10 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
     int width = hmask + 1, r = ((x % width) + width) % width;
     return r >= 256 && r < 256 + (width - 256) / 2;
   };
-  //(layers drawn from the game's own level data this frame, see zelda.cpp and mmxwide.cpp)
-  const bool levelLayer = source <= Source::BG2 && (ppufast.mmx.on[source] || ppufast.zelda.on[source]);
+  //(layers drawn from or bounded by the game's own level/room data this frame, see zelda.cpp and mmxwide.cpp)
+  const bool levelLayer = source <= Source::BG2 && (ppufast.mmx.on[source] || ppufast.zelda.on[source] || ppufast.zelda.indoors);
   const bool wsOldCheck = ws > 0 && !hires && !offsetPerTileMode && !self.mosaicEnable && !smwWide && !zeldaSides && !mmxSides
-                       && !ppufast.smw.cart && ppufast.wsOldOn() && ppufast.wsLayer[source].foreign;
+                       && !ppufast.zelda.indoors && !ppufast.smw.cart && ppufast.wsOldOn() && ppufast.wsLayer[source].foreign;
   //offset per tile (Mode 2): games tilt or bend a layer by giving each column of the picture its own
   //scroll position (Star Fox tilts its sky when banking). the table only covers the original picture;
   //where its positions follow a straight line across the picture, the line is continued into the side
@@ -296,15 +366,41 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
         }
       }
     }
+    const int rawWx = x + (int)hscroll;
     hoffset &= hmask;
     voffset &= vmask;
+
+    // ALttP dark rooms place 4 directional 256x256 lamp cones in the 4 quadrants of BG1:
+    // clamp side-area tiles outside Link's active cone quadrant to that quadrant's solid dark border.
+    if(ppufast.zelda.lampCone && source == Source::BG1 && (gx + 8 <= 0 || gx >= 256)
+    && !hires && !offsetPerTileMode && !self.tileSize && self.screenSize == 3) {
+      int linkBgX = (ppufast.zelda.lampGx + (int)hscroll0) & 511;
+      int coneX = linkBgX & 256;
+      int relX = (linkBgX - coneX) + (gx - ppufast.zelda.lampGx);
+      if(relX < 0 || relX >= 256) {
+        int linkBgY = (ppufast.zelda.lampGy + (int)vscroll) & 511;
+        hoffset = coneX;
+        voffset = linkBgY & 256;
+      }
+    }
+
+    const bool doorPrior = ppufast.zelda.doorHold && (gx + 8 <= 0 || gx >= 256)
+                        && source <= Source::BG2 && (!ppufast.zelda.lampCone || source == Source::BG2)
+                        && !hires && !offsetPerTileMode && !self.tileSize && self.screenSize == 3
+                        && (ppufast.zelda.doorDir == 2 ? rawWx < ppufast.zelda.doorSeamX - 256
+                                                       : rawWx >= ppufast.zelda.doorSeamX + 256);
 
     if(wsOldCheck && (gx + 8 <= 0 || gx >= 256) && wsOld(source, self, hoffset, voffset, wsOldRight(gx, hmask))) {
       x += 8;  //left over from an earlier screen (wsstale.cpp)
       continue;
     }
+    int tlo = xlo, thi = xhi;
+    if(wsOldCheck) {
+      if(gx < 0 && gx + 8 > 0 && wsOld(source, self, hoffset, voffset, false)) tlo = max(tlo, -lpan);
+      if(gx < 256 && gx + 8 > 256 && wsOld(source, self, hoffset, voffset, true)) thi = min(thi, 256 - lpan);
+    }
 
-    if(wsCheck && !zeldaSides && !mmxSides && (gx + 8 <= 0 || gx >= 256)
+    if(wsCheck && !zeldaSides && !mmxSides && !doorPrior && (gx + 8 <= 0 || gx >= 256)
     && wsStale(self, hoffset, voffset, x + (int)hscroll, (int)(y + vscroll), hmask, vmask)) {
       x += 8;  //only tiles wholly in the side areas: the original picture is never changed
       continue;
@@ -363,7 +459,12 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
       if(zeldaWord < 0) { x += 8; continue; }  //beyond the edge of the stage
     }
 
-    uint tileNumber = zeldaWord >= 0 ? (uint)zeldaWord : smwWide ? smwWide[(voffset >> 3 & 31) * 128 + (hoffset >> 3 & 127)] : getTile(self, hoffset, voffset);
+    uint doorOffset = ((voffset >> 3 & 32) ? 2048 : 0) + ((hoffset >> 3 & 32) ? 1024 : 0)
+                    + ((voffset >> 3 & 31) << 5) + (hoffset >> 3 & 31);
+    uint tileNumber = zeldaWord >= 0 ? (uint)zeldaWord
+                    : doorPrior ? ppufast.smw.wide[source][doorOffset]
+                    : smwWide ? smwWide[(voffset >> 3 & 31) * 128 + (hoffset >> 3 & 127)]
+                    : getTile(self, hoffset, voffset);
     uint mirrorY = tileNumber & 0x8000 ? 7 : 0;
     uint mirrorX = tileNumber & 0x4000 ? 7 : 0;
     uint8 tilePriority = self.priority[bool(tileNumber & 0x2000)];
@@ -397,11 +498,11 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
         }
       }
       if(mirrorX) colors = __builtin_bswap64(colors);
-      const bool inside = x >= xlo && x + 8 <= xhi;
+      const bool inside = x >= tlo && x + 8 <= thi;
       for(uint tileX = 0; tileX < 8; tileX++, x++, colors >>= 8) {
         uint color = colors & 255;
         if(!color) continue;
-        if(!inside && (x < xlo || x >= xhi)) continue;
+        if(!inside && (x < tlo || x >= thi)) continue;
         uint px = x + wsAll;
         bool plotA = aboveOn && !windowAbove[px] && tilePriority > above[px].priority;
         bool plotB = belowOn && !windowBelow[px] && tilePriority > below[px].priority;
@@ -414,7 +515,7 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
     }
 
     for(uint tileX = 0; tileX < 8; tileX++, x++) {
-      if(x < xlo || x >= xhi) continue;
+      if(x < tlo || x >= thi) continue;
       if(--mosaicCounter == 0) {
         uint color, shift = mirrorX ? tileX : 7 - tileX;
       /*if(self.tileMode >= TileMode::BPP2)*/ {
@@ -449,26 +550,26 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
       if(!hires) {
         if(ppufast.hires() && ppufast.hd()) {
           // In hires mode non-hires backgrounds seem to be rendered on every second pixel (see water in Kirby)
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotHD(above, x, source, mosaicPriority, mctc, true, true);
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotHD(below, x, source, mosaicPriority, mctc, true, true);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotHD(above, x, source, mosaicPriority, mctc, true, true);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotHD(below, x, source, mosaicPriority, mctc, true, true);
           // So we force low priority for half of every pixel
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotHD(above, x, source, self.priority[0], mctc, true, false);
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotHD(below, x, source, self.priority[0], mctc, true, false);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotHD(above, x, source, self.priority[0], mctc, true, false);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotHD(below, x, source, self.priority[0], mctc, true, false);
         } else {
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(x, false)]) plotAbove(x, source, mosaicPriority, mctc);
-          if(self.belowEnable && !windowBelow[ppufast.winXad(x, true)]) plotBelow(x, source, mosaicPriority, mctc);
+          if(self.aboveEnable && !windowAbove[winXad(x, false)]) plotAbove(x, source, mosaicPriority, mctc);
+          if(self.belowEnable && !windowBelow[winXad(x, true)]) plotBelow(x, source, mosaicPriority, mctc);
         }
       } else {
         int X = x / 2;
         if(!ppufast.hd()) {
           if(x & 1) {
-            if(self.aboveEnable && !windowAbove[ppufast.winXad(X, false)]) plotAbove(X, source, mosaicPriority, mctc);
+            if(self.aboveEnable && !windowAbove[winXad(X, false)]) plotAbove(X, source, mosaicPriority, mctc);
           } else {
-            if(self.belowEnable && !windowBelow[ppufast.winXad(X, true)]) plotBelow(X, source, mosaicPriority, mctc);
+            if(self.belowEnable && !windowBelow[winXad(X, true)]) plotBelow(X, source, mosaicPriority, mctc);
           }
         } else {
-          if(self.aboveEnable && !windowAbove[ppufast.winXad(X, false)]) plotHD(above, X, source, mosaicPriority, mctc, true, x & 1);
-          if(self.belowEnable && !windowBelow[ppufast.winXad(X, true)]) plotHD(below, X, source, mosaicPriority, mctc, true, x & 1);
+          if(self.aboveEnable && !windowAbove[winXad(X, false)]) plotHD(above, X, source, mosaicPriority, mctc, true, x & 1);
+          if(self.belowEnable && !windowBelow[winXad(X, true)]) plotHD(below, X, source, mosaicPriority, mctc, true, x & 1);
         }
       }
     }

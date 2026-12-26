@@ -28,14 +28,17 @@ auto PPU::wsReset() -> void {
   wsFrame = 1;
   for(uint n : range(4)) wsCutValid[n] = false, wsRestFrames[n] = 0, wsTurning[n] = false;
   wsShown = false, wsDarkFrom = 0, wsShownFrom = 0;
+  wsFullShown = false, wsFullDarkFrom = 0;
   wsMidValid = false;
+  wsMode7Seen = 0, wsMode7Frame = false;
   for(uint n : range(4)) for(uint y : range(240)) wsEdgeShown[n][y] = true, wsEdgeSelf[n][y] = false;
   for(uint n : range(4)) for(uint y : range(240)) wsLineScroll[n][y] = 0;
   for(uint n : range(4)) wsOffLines[n] = 0;
   for(uint n : range(4)) wsScrolled[n] = false, wsScrollFrames[n] = 0;
+  for(uint n : range(4)) wsVertScrolled[n] = false, wsVertFrames[n] = 0, wsVertRest[n] = 0, wsVertPattern[n] = false;
   for(uint n : range(4)) wsTravelled[n] = 0, wsTorn[n] = 0;
-  for(uint n : range(4)) for(uint y : range(240)) wsLineTouched[n][y] = false;
-  for(uint n : range(4)) for(uint y : range(240)) wsLineMoved[n][y] = false;
+  for(uint n : range(4)) for(uint y : range(240)) wsLineSeen[n][y] = false, wsLineTouched[n][y] = false;
+  for(uint n : range(4)) for(uint y : range(240)) wsLineMoved[n][y] = false, wsLineVertMoved[n][y] = false;
 }
 
 //a batch of at least this many words written to one map in one frame loads a screen or a level
@@ -51,6 +54,12 @@ static const uint wsBulkWords = 256;
 static const int wsCutPixels = 48;
 
 auto PPU::wsCutFrame() -> void {
+  bool fullShown = false;
+  for(uint y = 1; y < 224 && !fullShown; y++) {
+    if(!lines[y].io.displayDisable && lines[y].io.displayBrightness > 0) fullShown = true;
+  }
+  if(!fullShown && wsFullShown) wsFullDarkFrom = wsFrame;
+  wsFullShown = fullShown;
   bool shown = !io.displayDisable && io.displayBrightness > 0;
   if(!shown && wsShown) wsDarkFrom = wsFrame;
   if(shown && !wsShown) wsShownFrom = wsFrame;
@@ -103,9 +112,10 @@ auto PPU::wsCutFrame() -> void {
       }
       if(cut) {
         wsScrollFrames[n] = 0;  //(scrolling before a new screen says nothing about it)
+        wsVertFrames[n] = 0, wsVertRest[n] = 0, wsVertPattern[n] = false;
         wsTravelled[n] = 0, wsTorn[n] = 0;
-        for(uint y : range(240)) wsLineTouched[n][y] = false;
-        for(uint y : range(240)) wsLineMoved[n][y] = false;
+        for(uint y : range(240)) wsLineSeen[n][y] = false, wsLineTouched[n][y] = false;
+        for(uint y : range(240)) wsLineMoved[n][y] = false, wsLineVertMoved[n][y] = false;
         auto& layer = wsLayer[n];
         if(bg.screenAddress != layer.screenAddress || bg.screenSize != layer.screenSize) {
           layer = {};
@@ -123,6 +133,60 @@ auto PPU::wsCutFrame() -> void {
   wsShown = shown;
 }
 
+auto PPU::wsVertFrame() -> void {
+  for(uint n : range(4)) {
+    wsVertPattern[n] = false;
+    auto& bg = wsBg(n);
+    if(!wsExt || wsLayer[n].streams || bg.tileMode > TileMode::BPP8 || bg.tileSize || (bg.screenSize & 1)) continue;
+    uint need = mmx.dkc && mmx.on[mmx.dkcLayer] ? 8u : 60u;
+    if(wsVertFrames[n] < need || wsVertRest[n] > 4) continue;
+    if(!(mmx.dkc && mmx.on[mmx.dkcLayer]) && wsTravelled[n] < 32) continue;
+    uint bpp = 2 << bg.tileMode;
+    uint maskY = bg.screenSize & 2 ? 63 : 31;
+    uint shiftX = (bg.hoffset >> 3) & 31;
+    int8_t blank[1024];
+    memory::fill<int8_t>(blank, 1024, -1);
+    auto hasPixels = [&](uint16 w) -> bool {
+      uint c = w & 1023;
+      if(blank[c] < 0) {
+        uint base = bg.tiledataAddress + c * 4 * bpp;
+        uint16 any = 0;
+        for(uint i : range(4 * bpp)) any |= vram[vramExt(base + i)];
+        blank[c] = any == 0;
+      }
+      return !blank[c];
+    };
+    uint64 edgeSeen[16] = {}, innerSeen[16] = {};
+    uint edgeRows = 0, innerAll = 0;
+    for(uint py = 0; py < 224; py += 8) {
+      uint my = ((bg.voffset + py) >> 3) & maskY;
+      uint rowBase = bg.screenAddress + (my & 31) * 32 + (my & 32 ? 1024 : 0);
+      bool leftOn = false, rightOn = false;
+      for(uint col : range(32)) {
+        uint mx = (shiftX + col) & 31;
+        uint16 w = vram[vramExt(rowBase + mx)];
+        if(!hasPixels(w)) continue;
+        uint c = w & 1023;
+        if(col < 2) leftOn = true;
+        if(col >= 30) rightOn = true;
+        if(col < 4 || col >= 28) {
+          edgeSeen[c >> 6] |= 1ull << (c & 63);
+        } else if(!(innerSeen[c >> 6] >> (c & 63) & 1)) {
+          innerSeen[c >> 6] |= 1ull << (c & 63);
+          innerAll++;
+        }
+      }
+      if(leftOn && rightOn) edgeRows++;
+    }
+    uint innerShared = 0;
+    for(uint k : range(16)) {
+      uint64 both = innerSeen[k] & edgeSeen[k];
+      while(both) both &= both - 1, innerShared++;
+    }
+    wsVertPattern[n] = edgeRows >= 6 && innerAll > 0 && innerShared * 2 >= innerAll;
+  }
+}
+
 //leftovers are only left out when they look like another screen. the tiles of a sky, a pattern or a
 //floor are the same ones the picture itself shows, so a layer whose old side tiles are mostly tiles
 //also inside the picture keeps them: they continue what is on screen
@@ -130,6 +194,7 @@ auto PPU::wsCutFrame() -> void {
 auto PPU::wsJudgeFrame() -> void {
   //(a Mode 7 scene, not a few Mode 7 lines used as a bar or a border)
   bool mode7 = wsMode7Seen >= 32;
+  wsMode7Frame = mode7;
   wsMode7Seen = 0;
   for(uint n : range(4)) {
     auto& layer = wsLayer[n];
@@ -173,13 +238,24 @@ auto PPU::wsJudgeFrame() -> void {
     static uint64 seen[1024];
     memory::fill<uint64>(seen, 1024);
     uint palettes = 0;  //palettes the picture's tiles use
-    uint32 pictureAge = ~0u;  //when the oldest tile inside the picture was written
-    for(uint py = 0; py < 224; py += tile) for(uint px = 0; px < 256 + tile; px += tile) {
+    uint32 pictureAge = ~0u;  //when the oldest non-empty tile inside the picture was written
+    uint picCells = 0, picZeros = 0;
+    bool rowEmpty[240] = {};
+    for(uint py = 0; py < 224; py += tile) {
       if(!lineOwn(py)) continue;
-      uint16 w = vram[wordAt(px, py)];
-      pictureAge = min(pictureAge, wsAge[wordAt(px, py)]);
-      seen[w >> 6] |= 1ull << (w & 63);
-      if(w) palettes |= 1 << (w >> 10 & 7);
+      bool anyInRow = false;
+      for(uint px = 0; px < 256 + tile; px += tile) {
+        uint a = wordAt(min(px, 255u), py);
+        uint16 w = vram[a];
+        picCells++, picZeros += !w;
+        if(w) {
+          anyInRow = true;
+          pictureAge = min(pictureAge, wsAge[a]);
+          palettes |= 1 << (w >> 10 & 7);
+        }
+        seen[w >> 6] |= 1ull << (w & 63);
+      }
+      rowEmpty[py] = !anyInRow;
     }
     //each side area: its tiles (after a cut: only those not written since), each different tile counted
     //once. a sky or a pattern repeats a few tiles the picture also shows; another screen, or garbage
@@ -212,11 +288,15 @@ auto PPU::wsJudgeFrame() -> void {
     uint olds = 0;
     for(uint side : range(2)) {
       //all: every tile in the side area; old: only those not written since the screen began
-      uint all = 0, allKnown = 0, allUnseen = 0, old = 0, oldKnown = 0, older = 0, olderKnown = 0;
+      uint all = 0, allKnown = 0, allUnseen = 0, old = 0, oldKnown = 0, older = 0, olderKnown = 0, olderUnseen = 0;
       //(the last bulk load of this map, if it wrote the whole picture: the screen being shown was loaded
       //then, whether or not the camera cut. it can lie before the cut, as when a scene goes on in a level
       //loaded earlier, or after it, as when a game loads its next room without moving the camera)
-      uint32 load = layer.loaded && pictureAge >= layer.loaded && layer.loaded != layer.scene ? layer.loaded : 0;
+      uint32 load = 0;
+      if(pictureAge != ~0u) {
+        if(layer.loaded && pictureAge >= layer.loaded && layer.loaded != layer.scene) load = layer.loaded;
+        if(wsFullDarkFrom > load && pictureAge >= wsFullDarkFrom && wsFullDarkFrom != layer.scene) load = wsFullDarkFrom;
+      }
       uint cells = 0, zeros = 0;
       static uint64 counted[1024];
       memory::fill<uint64>(counted, 1024);
@@ -230,9 +310,10 @@ auto PPU::wsJudgeFrame() -> void {
           counted[w >> 6] |= 1ull << (w & 63);
           bool known = seen[w >> 6] >> (w & 63) & 1;
           all++, allKnown += known;
-          if(!(palettes >> (w >> 10 & 7) & 1)) allUnseen++;
+          bool unseenPal = !(palettes >> (w >> 10 & 7) & 1);
+          if(unseenPal) allUnseen++;
           if(layer.scene && wsAge[a] < layer.scene) old++, oldKnown += known;
-          if(load && wsAge[a] < load) older++, olderKnown += known;
+          if(load && wsAge[a] < load) older++, olderKnown += known, olderUnseen += unseenPal;
         }
       }
       //after a cut: leftovers of the screen before (only the tiles not written since are left out)
@@ -284,6 +365,72 @@ auto PPU::wsJudgeFrame() -> void {
         bool still = !wsMoving(n) && all >= 16 && allKnown * 100 < all * 3 && contacts * 4 < max(edges, 1u);
         if(unrelated || incoherent || still) mode = 2;
       }
+      //a stationary HUD/dialog/panel overlay (e.g. shifted by voffset = -1 or hoffset = 256) often keeps
+      //pre-staged messages, comic panels or large menu boxes in the unused half of a 512px map, reusing
+      //the picture's own font, border or solid fill tiles
+      const bool horizStill = !wsMoving(n) && !wsScrollFrames[n] && wsSteady[n];
+      bool ownPageAligned = wsRestFrames[n] >= 4;
+      for(uint py = 0; py < 224 && ownPageAligned; py += 8) {
+        if(lineOwn(py) && (lineBg(py).hoffset & 255)) ownPageAligned = false;
+      }
+      if(!mode && all && bg.tileMode <= TileMode::BPP4 && !bg.tileSize
+      && (horizStill || ownPageAligned) && !layer.streams) {
+        if(horizStill && picCells && picZeros * 2 >= picCells) {
+          uint contacts = 0;
+          for(uint py = 0; py < 224 && !contacts; py += 8) {
+            if(!lineOwn(py)) continue;
+            if(vram[wordAt(side ? 248 : 0, py)] && vram[wordAt(side ? 256 : -8, py)]) contacts++;
+          }
+          if(!contacts) {
+            uint orphanPairs = 0;
+            for(uint py = 0; py < 224; py += 8) {
+              if(!lineOwn(py)) continue;
+              if(bg.tileMode != TileMode::BPP2 && !rowEmpty[py]) {
+                //on 4bpp panel layers, allow disconnected side islands when the picture edges are wide blank margins
+                if(vram[wordAt(8, py)] || vram[wordAt(16, py)] || vram[wordAt(232, py)] || vram[wordAt(240, py)]) continue;
+              } else if(bg.tileMode == TileMode::BPP2 && !rowEmpty[py]) continue;
+              for(int px = side ? 256 : -ext; px + 8 < (side ? 256 + ext : 0); px += 8) {
+                if(vram[wordAt(px, py)] && vram[wordAt(px + 8, py)]) orphanPairs++;
+              }
+            }
+            if(orphanPairs >= 3) mode = 2;
+          }
+        }
+        if(!mode && cells >= 256) {
+          //Boyer-Moore majority pass for a large pre-staged solid-fill dialog/menu box in the offscreen half
+          uint16 cand = 0;
+          uint lead = 0;
+          for(uint py = 0; py < 224; py += 8) {
+            if(!lineOwn(py)) continue;
+            for(int px = side ? 256 : -ext; px < (side ? 256 + ext : 0); px += 8) {
+              uint16 w = vram[wordAt(px, py)];
+              if(!w) continue;
+              if(!lead) cand = w, lead = 1;
+              else if(w == cand) lead++;
+              else lead--;
+            }
+          }
+          if(cand) {
+            uint sideCnt = 0, picCnt = 0;
+            for(uint py = 0; py < 224; py += 8) {
+              if(!lineOwn(py)) continue;
+              for(int px = side ? 256 : -ext; px < (side ? 256 + ext : 0); px += 8) sideCnt += vram[wordAt(px, py)] == cand;
+              for(uint px = 0; px < 256; px += 8) picCnt += vram[wordAt(px, py)] == cand;
+            }
+            if(sideCnt * 100 >= cells * 30 && picCnt * 2 + 96 <= sideCnt) {
+              uint bpp = 2 << bg.tileMode;
+              uint base = (bg.tiledataAddress + (cand & 1023) * 4 * bpp) & 0x7fff;
+              bool flatTile = true;
+              for(uint r = 1; r < 8 && flatTile; r++) {
+                for(uint p = 0; p < bpp / 2 && flatTile; p++) {
+                  if(vram[(base + p * 8 + r) & 0x7fff] != vram[(base + p * 8) & 0x7fff]) flatTile = false;
+                }
+              }
+              if(flatTile) mode = 2;
+            }
+          }
+        }
+      }
       //leftovers left out, and all that remains is a sliver right beside the picture (at most 32 pixels,
       //with nothing further out): the margin a game's loader writes around a screen, never meant to be
       //seen, which in a one-screen room holds copies of the room's own edge (The Lost Vikings 2 ship
@@ -310,6 +457,39 @@ auto PPU::wsJudgeFrame() -> void {
       //areas. on a layer whose picture never uses word 0, it is left out of the side areas
       layer.zeroSide[side] = zeros && !(seen[0] & 1);
       if(side == 0) layer.judgedOld = all, layer.judgedKnown = allKnown;
+    }
+    //a one-screen picture aligned off the 8px/16px grid fills 33 or 34 8x8 columns (at most 8 pixels
+    //beyond each edge of [0, 256)) inside an otherwise blank 512px+ map: leave that alignment margin out
+    if(!bg.tileSize && ext > 0 && !smw.cart && !zelda.cart && !(n <= 1 && (mmx.on[n] || zelda.on[n]))) {
+      bool tile0Blank = true;
+      uint bpp = 2 << bg.tileMode;
+      for(uint i = 0; i < 4 * bpp && tile0Blank; i++) {
+        if(vram[(bg.tiledataAddress + i) & 0x7fff]) tile0Blank = false;
+      }
+      if((tile0Blank || layer.zeroSide[0]) && (tile0Blank || layer.zeroSide[1])) {
+        auto freshAt = [&](int px, uint py, uint side) -> bool {
+          if(layer.foreignSide[side] == 2) return false;
+          uint a = wordAt(px, py);
+          if(!vram[a]) return false;
+          if(layer.foreignSide[side] == 1 && wsAge[a] < layer.oldBefore[side]) return false;
+          return true;
+        };
+        bool edgeInL = false, edgeInR = false, overL = false, overR = false, beyond = false;
+        for(uint py = 0; py < 224 && !beyond; py += 8) {
+          if(!lineOwn(py)) continue;
+          if(vram[wordAt(0, py)]) edgeInL = true;
+          if(vram[wordAt(255, py)]) edgeInR = true;
+          if(freshAt(-1, py, 0)) overL = true;
+          if(freshAt(256, py, 1)) overR = true;
+          for(int px = -9; px >= -ext && !beyond; px -= 8) if(freshAt(px, py, 0)) beyond = true;
+          if(!beyond && freshAt(-ext, py, 0)) beyond = true;
+          for(int px = 264; px < 256 + ext && !beyond; px += 8) if(freshAt(px, py, 1)) beyond = true;
+        }
+        if(!beyond && edgeInL && edgeInR && (overL || overR)) {
+          if(overL) layer.foreignSide[0] = 2;
+          if(overR) layer.foreignSide[1] = 2;
+        }
+      }
     }
     layer.foreign = layer.foreignSide[0] || layer.foreignSide[1];
   }
@@ -461,8 +641,8 @@ auto PPU::wsMapWrite(uint address) -> void {
 auto PPU::Line::wsOld(uint source, PPU::IO::Background& self, uint hoffset, uint voffset, bool right) const -> bool {
   const auto& layer = ppufast.wsLayer[source];
   if(!layer.foreignSide[right] || !ppufast.wsAge) return false;
-  if(layer.foreignSide[right] == 2) return true;  //unrelated to the picture altogether
   if(self.screenAddress != layer.screenAddress || self.screenSize != layer.screenSize) return false;
+  if(layer.foreignSide[right] == 2) return true;  //unrelated to the picture altogether
   uint tileSize = 3 + self.tileSize;
   uint screenX = self.screenSize & 1 ? 32 << 5 : 0;
   uint screenY = self.screenSize & 2 ? 32 << 5 + (self.screenSize & 1) : 0;

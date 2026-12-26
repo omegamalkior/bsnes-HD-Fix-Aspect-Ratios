@@ -25,8 +25,6 @@ struct PPU : PPUcounter {
   alwaysinline auto widescreenRaw() const -> uint;
   alwaysinline auto wsbg(uint bg) const -> uint;
   alwaysinline auto wsobj() const -> uint;
-  alwaysinline auto winXad(uint x, bool bel) const -> uint;
-  alwaysinline auto winXadHd(uint x, bool bel) const -> uint;
   alwaysinline auto strwin() const -> bool;
   alwaysinline auto wsNoRepeatOn() const -> bool;
   alwaysinline auto wsStaleOn() const -> bool;
@@ -35,7 +33,6 @@ struct PPU : PPUcounter {
   alwaysinline auto vramExt(uint addr) const -> uint;
   alwaysinline auto bgGrad() const -> uint;
   alwaysinline auto windRad() const -> uint;
-  alwaysinline auto plainWindows() const -> bool;
   alwaysinline auto wsOverrideCandidate() const -> bool;
   alwaysinline auto wsOverride() const -> bool;
   alwaysinline auto wsBgCol() const -> bool;
@@ -347,9 +344,9 @@ public:
   struct Zelda {
     bool shadow = false, redux = false, firstPan = true;
     uint tileBase = 0x78000;
-    // A small area is replaced in WRAM while its last columns are still in view.
+    // A departing area is replaced in WRAM while its last columns or rows are still in view.
     uint8_t outgoing[64 * 128] = {};
-    int oldLeft = -1, oldTop = -1, oldSize = 0;
+    int oldLeft = -1, oldTop = -1, oldWidth = 0, oldHeight = 0;
     bool crossing = false;
     // One entry per tile row in the visible slice. Only ROM translations
     // are reused. Every VRAM word is still checked on every frame.
@@ -364,7 +361,14 @@ public:
     int left = 0, top = 0, width = 0, height = 0;  //the area, in world pixels
     int room = -1, roomScrollX = 0;  //indoors: the room, and where its camera started
     uint8 module = 0, submodule = 0;  //the game's mode (the one a message or menu was opened from)
-    bool roomMoved = false;          //...the camera has moved sideways in it
+    bool roomMoved = false, roomSteady = false;  //...the camera has moved sideways during normal play
+    bool indoors = false, verticalIndoor = false;
+    int indoorLeft = 0, indoorRight = 0, indoorSeamY = 0;
+    bool indoorHalf = false;
+    bool doorSnapshot = false, doorHold = false;
+    int doorSeamX = 0, doorDir = 0;
+    bool lampCone = false;
+    int lampGx = 128, lampGy = 112;
     int pan = 0;                     //pixels the view is moved right, so it does not show past the area or room (zeldaPan)
   } zelda;
   auto zeldaPan() -> void;
@@ -455,7 +459,9 @@ public:
   //since its screen began. it stays so until the next screen (a sky stays when the player stops)
   //(in a Donkey Kong Country level whose layout is verified, a layer scrolled for 8 frames already moves: what
   //scrolls there besides the level is its sky, sea or fog, which otherwise fills the sides a second late)
-  auto wsMoving(uint n) const -> bool { return wsScrollFrames[n] >= (mmx.dkc && mmx.on[mmx.dkcLayer] ? 8u : 60u); }
+  auto wsMoving(uint n) const -> bool {
+    return wsScrollFrames[n] >= ((mmx.dkc && mmx.on[mmx.dkcLayer]) || wsMode7Frame || wsMode7Seen >= 32 ? 8u : 60u);
+  }
   //how far the layer as a whole has got from where it was when its screen began, in pixels: the average
   //over the lines the game has moved of how far each is from where it began (within half a screen either
   //way), at most so far on this screen. and how far its lines got from each other: how much further the
@@ -467,13 +473,20 @@ public:
   //moves, and is not a picture torn into lines that swing far either way while it stays where it is (the
   //Prince of Persia title dissolving in waves). a sea rippling a few pixels or a city shaking stays one
   auto wsPattern(uint n) const -> bool {
-    return wsMoving(n) && ((mmx.dkc && mmx.on[mmx.dkcLayer]) || wsTravelled[n] >= 32 || wsTorn[n] < 24);
+    return wsMoving(n) && ((mmx.dkc && mmx.on[mmx.dkcLayer]) || wsMode7Frame || wsMode7Seen >= 32 || wsTravelled[n] >= 32 || wsTorn[n] < 24);
   }
+  bool wsLineSeen[4][240] = {};
+  bool wsLineVertMoved[4][240] = {};
+  bool wsVertScrolled[4] = {};
+  uint32 wsVertFrames[4] = {};
+  uint8 wsVertRest[4] = {};
+  bool wsVertPattern[4] = {};
   bool wsSteady[4] = {};  //the layer has the same horizontal scroll on every line being rendered
   uint32 wsFrame = 1;
   auto wsReset() -> void;
   auto wsMapWrite(uint address) -> void;
   auto wsCutFrame() -> void;
+  auto wsVertFrame() -> void;
   auto wsJudgeFrame() -> void;
   auto wsBg(uint n) -> IO::Background&;
   auto wsFrameTiles() -> void;
@@ -487,6 +500,7 @@ public:
   int wsObjectX[4] = {};    //...where that half stands in the picture
   uint16 wsObjectMap[4] = {}, wsObjectH[4] = {};  //...the map and scroll it was judged at
   uint wsMode7Seen = 0;  //how many Mode 7 lines the frame being drawn has
+  bool wsMode7Frame = false;  //whether the previous frame was a Mode 7 scene (>= 32 Mode 7 lines)
   uint16 wsMidH[4] = {}, wsMidV[4] = {};  //each layer's scroll in the middle of the last frame
   IO::Background wsMidBg[4];  //each layer as the middle of the last frame was drawn with it (games
                               //change maps and scroll for status bars after line 0)
@@ -516,6 +530,8 @@ public:
   bool wsShown = false;     //the previous frame was displayed (not blanked or faded out)
   uint32 wsDarkFrom = 0;    //first frame of the latest period the display was blanked or faded out
   uint32 wsShownFrom = 0;   //first frame the display was shown again after it
+  bool wsFullShown = false;   //some scanline of the previous frame was displayed
+  uint32 wsFullDarkFrom = 0;  //first frame of the latest period every scanline was blanked or dark
 
 
   uint ItemLimit = 0;
@@ -557,7 +573,12 @@ public:
     //object.cpp
     auto renderObject(PPU::IO::Object&) -> void;
 
-    //window.cpp
+    //ppu.cpp / window.cpp
+    alwaysinline auto igwinActive(bool bel) const -> bool;
+    alwaysinline auto winXad(uint x, bool bel) const -> uint;
+    alwaysinline auto winXadHd(uint x, bool bel) const -> uint;
+    alwaysinline auto plainWindows() const -> bool;
+    auto windowExpand(const PPU::IO::WindowLayer* layerWin, bool two, bool& expandL, bool& expandR) const -> void;
     alwaysinline auto renderWindow(PPU::IO::WindowLayer&, bool enable,
                                    bool output[1024], uint ws, bool stretch) -> void;
     alwaysinline auto renderWindow(PPU::IO::WindowColor&, uint mask, bool *output,

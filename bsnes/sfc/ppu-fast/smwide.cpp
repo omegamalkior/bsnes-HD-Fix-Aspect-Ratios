@@ -7,11 +7,18 @@ auto PPU::smwPower() -> void {
   smw = {};
   for(uint y : range(240)) smw.maskL[y] = -4096, smw.maskR[y] = 4096;
   for(uint n : range(128)) smw.sprBuild[n] = smw.sprPending[n] = smw.sprTrue[n] = 0x7fff;
+  static const char* smwSha256 = "12b77c4bc9c1832cee8881244659065ee1d84c70c3d29e6eaf92e6798cc2ca72";
   auto hashes = cartridge.hashes();
-  smw.cart = hashes.size() && hashes[0] == "12b77c4bc9c1832cee8881244659065ee1d84c70c3d29e6eaf92e6798cc2ca72";
+  smw.cart = hashes.size() && hashes[0] == smwSha256;
+  if(!smw.cart && cartridge.rom.size() >= 0x300000) {
+    uint offset = (cartridge.rom.size() & 0x7fff) == 512 ? 512 : 0;
+    if(cartridge.rom.size() - offset == 0x300000) {
+      smw.cart = Hash::SHA256({cartridge.rom.data() + offset, 0x300000}).digest() == smwSha256;
+    }
+  }
 }
 
-static bool smwWasLevel = false;
+static bool smwWasRoom = false;
 
 //the game has finished this frame's sprite list. (records are not cleared here: the game sometimes
 //finishes the same list twice, and a record only ever applies to a sprite whose position it matches)
@@ -69,7 +76,9 @@ auto PPU::smwFrame() -> void {
   if(state != 0x08) smw.box = false;
   if(io.bgMode != 1 || bg.screenSize != 1 || bg.tileSize) level = false;
   if(W < 16 || H < 14 || W * H * 2 > 0x6400) level = false;
-  if(r16(0x179c)) level = false;  //boss rooms keep the original picture
+  bool inRoom = level;
+  bool boss = inRoom && r16(0x179c) != 0;
+  if(boss) level = false;  //boss rooms keep the original picture
 
   if(level) {
     //camera position that matches the scroll registers of the frame about to be drawn
@@ -80,7 +89,7 @@ auto PPU::smwFrame() -> void {
 
     //near the edges of a room, shift the picture so that the room fills as much of it as possible
     smw.panTarget = panFor(camX, W * 16);
-    if(smwWasLevel) smw.pan += max(-16, min(16, smw.panTarget - smw.pan));
+    if(smwWasRoom) smw.pan += max(-16, min(16, smw.panTarget - smw.pan));
     else smw.pan = smw.panTarget;
     smw.panFrom = smw.panTo = smw.pan;
     smw.doorFrames = 0;
@@ -143,8 +152,9 @@ auto PPU::smwFrame() -> void {
     int screensW = r16(0x07a9), screensH = r16(0x07ab);
     int sxA = max(0, min(screensW - 1, camX >> 8)), sxB = max(0, min(screensW - 1, (camX + 255) >> 8));
     auto shown = [&](int sx, int sy) -> bool {
-      if(sx < 0 || sx >= screensW) return false;
-      if(sy < 0 || sy >= screensH || sy * screensW + sx >= 0x32) return true;
+      if(sx < 0 || sx >= screensW || screensH <= 0) return false;
+      sy = max(0, min(screensH - 1, sy));
+      if(sy * screensW + sx >= 0x32) return false;
       return cpu.wram[0xcd20 + sy * screensW + sx] != 0;
     };
     int lastRow = -9999, L = 0, R = 0;
@@ -185,12 +195,22 @@ auto PPU::smwFrame() -> void {
     }
     smw.hud = true;
     for(uint y : range(240)) smw.maskL[y] = -smw.pan, smw.maskR[y] = 256 - smw.pan;
+  } else if(boss) {
+    smw.panTarget = 0;
+    if(smwWasRoom && !io.displayDisable && io.displayBrightness > 0) {
+      smw.pan += max(-16, min(16, -smw.pan));
+    } else {
+      smw.pan = 0;
+    }
+    smw.panFrom = smw.panTo = smw.pan;
+    smw.hud = true;
+    for(uint y : range(240)) smw.maskL[y] = -smw.pan, smw.maskR[y] = 256 - smw.pan;
   } else {
     //anything else (menus, the map, cutscenes) keeps the original picture in the middle
     smw.pan = smw.panTarget = smw.panFrom = smw.panTo = 0;
     for(uint y : range(240)) smw.maskL[y] = 0, smw.maskR[y] = 256;
   }
-  smwWasLevel = level;
+  smwWasRoom = inRoom;
 }
 
 //self-check counters for the test tools: {side-area sprite tiles without a recorded position,

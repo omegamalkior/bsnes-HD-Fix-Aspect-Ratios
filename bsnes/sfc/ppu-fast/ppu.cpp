@@ -182,13 +182,14 @@ auto PPU::scanline() -> void {
       for(uint y : range(240)) wsEdgeLines[n] += wsEdgeSelf[n][y];
     }
     {
-      uint backdrop = 0, shownLines = 0;
+      uint backdrop = 0, shownLines = 0, wideLines = 0;
       for(uint y = 1; y < 225; y++) {
         if(lines[y].io.displayDisable) continue;
         shownLines++, backdrop += wsBackdropLine[y];
+        if(lines[y].wsWide[0] || lines[y].wsWide[1] || lines[y].wsWide[2] || lines[y].wsWide[3]) wideLines++;
       }
       if(shownLines >= 200) {
-        wsCoveredFrames = backdrop <= 64 ? wsCoveredFrames + 1 : 0;
+        wsCoveredFrames = (backdrop <= 64 || wideLines == 0) ? wsCoveredFrames + 1 : 0;
         wsBackdropCovered = wsCoveredFrames >= 4;
       }
     }

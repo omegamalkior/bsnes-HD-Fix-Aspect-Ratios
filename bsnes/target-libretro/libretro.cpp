@@ -18,6 +18,7 @@ static uint16_t audio_buffer_index = 0;
 static uint16_t audio_buffer_max = AUDIOBUFSIZE;
 
 static int run_ahead_frames = 0;
+static uint64_t frames_since_load = 0;
 
 static void audio_queue(int16_t left, int16_t right)
 {
@@ -1006,6 +1007,59 @@ void retro_run()
 		emulator->run();
 	else
 		run_with_runahead(run_ahead_frames);
+	frames_since_load++;
+}
+
+static bool boot_auto_state_is_stale()
+{
+	if (!program || !program->base_name) return false;
+
+	auto suffix = Location::suffix(program->base_name);
+	string base_norm = string(program->base_name).transform("\\", "/");
+	string base_no_ext = Location::base(base_norm).trimRight(suffix, 1L);
+	string rom_no_ext = string(base_norm).trimRight(suffix, 1L);
+
+	const char *save_dir_c = nullptr;
+	string save_dir;
+	if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &save_dir_c) && save_dir_c && *save_dir_c)
+		save_dir = string(save_dir_c).transform("\\", "/").trimRight("/", 1L);
+
+	string srm_path = save_dir ? string{save_dir, "/", base_no_ext, ".srm"}
+	                           : string{rom_no_ext, ".srm"};
+	if (!file::exists(srm_path)) return false;
+	uint64_t srm_mtime = file::timestamp(srm_path, file::time::modify);
+	if (srm_mtime == 0) return false;
+
+	vector<string> candidates;
+	if (save_dir) {
+		candidates.append({save_dir, "/", base_no_ext, ".state.auto"});
+		candidates.append({save_dir, "/", base_no_ext, ".auto"});
+		if (auto pos = save_dir.find("/saves/")) {
+			string states_dir = {save_dir.slice(0, *pos), "/states/", save_dir.slice(*pos + 7)};
+			candidates.append({states_dir, "/", base_no_ext, ".state.auto"});
+			candidates.append({states_dir, "/", base_no_ext, ".auto"});
+		} else if (save_dir.endsWith("/saves")) {
+			string states_dir = {save_dir.slice(0, save_dir.size() - 6), "/states"};
+			candidates.append({states_dir, "/", base_no_ext, ".state.auto"});
+			candidates.append({states_dir, "/", base_no_ext, ".auto"});
+		}
+	}
+	candidates.append({rom_no_ext, ".state.auto"});
+	candidates.append({rom_no_ext, ".auto"});
+
+	for (auto& auto_path : candidates) {
+		if (!file::exists(auto_path)) continue;
+		uint64_t auto_mtime = file::timestamp(auto_path, file::time::modify);
+		if (auto_mtime > 0 && srm_mtime > auto_mtime + 5) {
+			if (environ_cb) {
+				struct retro_message msg = {"Newer in-game save kept - skipped older auto-state", 240};
+				environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+			}
+			return true;
+		}
+		return false;
+	}
+	return false;
 }
 
 size_t retro_serialize_size()
@@ -1021,6 +1075,8 @@ bool retro_serialize(void *data, size_t size)
 
 bool retro_unserialize(const void *data, size_t size)
 {
+	if (frames_since_load == 0 && boot_auto_state_is_stale())
+		return false;
 	serializer s(static_cast<const uint8_t *>(data), size);
 	return emulator->unserialize(s);
 }
@@ -1118,6 +1174,7 @@ bool retro_load_game(const retro_game_info *game)
 	program->base_name = string(game->path);
 
 	program->load();
+	frames_since_load = 0;
 
 	emulator->connect(SuperFamicom::ID::Port::Controller1, SuperFamicom::ID::Device::Gamepad);
 	emulator->connect(SuperFamicom::ID::Port::Controller2, SuperFamicom::ID::Device::Gamepad);
@@ -1158,6 +1215,7 @@ bool retro_load_game_special(unsigned game_type,
 	}
 
 	program->load();
+	frames_since_load = 0;
 
 	emulator->connect(SuperFamicom::ID::Port::Controller1, SuperFamicom::ID::Device::Gamepad);
 	emulator->connect(SuperFamicom::ID::Port::Controller2, SuperFamicom::ID::Device::Gamepad);

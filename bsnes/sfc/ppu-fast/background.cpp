@@ -96,6 +96,13 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
               && io.bg3.screenSize == 0);
       const bool lakeBlend = ppufast.mmx.dkc && io.bgMode == 1 && !edgesClipped
           && inPixelBlend && dkcLevelSetup;
+      // DKC3 Northern Kremisphere world map draws 512px islands on BG1 (0x7800) over a repeating
+      // 256px ocean layer on BG2 (0x6c00); keep BG2 widened even when islands cover the edges.
+      const bool dkc3WorldMapOcean = ppufast.mmx.dkc && ppufast.mmx.dkcLayer == 1
+          && io.bgMode == 1 && source == Source::BG2 && !edgesClipped
+          && self.screenAddress == 0x6c00 && self.screenSize == 0
+          && io.bg1.screenAddress == 0x7800 && io.bg1.screenSize == 1
+          && io.bg3.screenAddress == 0x7000;
       const bool mode7Scene = ppufast.wsMode7Frame || ppufast.wsMode7Seen >= 32;
       bool periodicSky = false;
       if(oneScreenWide && !lineScrolled && !vertScrolled && !edgesClipped && this->y < 240
@@ -148,11 +155,11 @@ auto PPU::Line::renderBackground(PPU::IO::Background& self, uint8 source) -> voi
                                  && !(self.hoffset & 255) && ppufast.wsOffLines[source] == 0;
       if(oneScreenWide && this->y < 240
       && (((lineScrolled || vertScrolled)
-        && (lakeBlend
+        && (lakeBlend || dkc3WorldMapOcean
          || (mode7Scene && self.tileMode != TileMode::BPP2 && ppufast.wsEdgeShown[source][this->y])
          || (ppufast.wsPattern(source) && ppufast.wsEdgeLines[source] >= 16
              && ppufast.wsEdgeShown[source][this->y])))
-       || periodicSky))
+       || periodicSky || dkc3WorldMapOcean))
         oneScreenWide = false, scrollingLayer = true;
       else if(!oneScreenWide && !(edgesClipped && source <= Source::BG2) && !stationaryBpp2Ui
            && (lineScrolled || ppufast.wsMoving(source)
